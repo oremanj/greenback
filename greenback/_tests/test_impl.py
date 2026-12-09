@@ -467,3 +467,95 @@ async def test_double_greenlet(library):
 
     await greenback.with_portal_run(middle_fn_async)
     await greenback.with_portal_run_sync(middle_fn)
+
+
+def _run_with_portal_task_factory(async_fn):
+    import asyncio
+
+    def factory(loop, coro, **kwargs):
+        task = asyncio.Task(coro, loop=loop, **kwargs)
+        greenback.bestow_portal(task)
+        return task
+
+    async def main():
+        asyncio.get_running_loop().set_task_factory(factory)
+        await async_fn()
+
+    asyncio.run(main())
+
+
+def test_bestow_unstarted_aio_task_runs_first_step():
+    # Regression test for issue 39
+    import asyncio
+    from inspect import CORO_CREATED, getcoroutinestate
+
+    record = []
+
+    async def no_checkpoint():
+        return "after await_"
+
+    async def child():
+        record.append("entered")
+        assert has_portal()
+        record.append(await_(no_checkpoint()))
+        await anyio.sleep(1)
+        record.append("not reached")  # pragma: no cover
+
+    async def main():
+        before = asyncio.all_tasks()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(child)
+            [task] = asyncio.all_tasks() - before - {asyncio.current_task()}
+            assert has_portal(task)
+            assert getcoroutinestate(task.get_coro()) == CORO_CREATED
+            tg.cancel_scope.cancel()
+
+    _run_with_portal_task_factory(main)
+    assert record == ["entered", "after await_"]
+
+
+def test_bestow_unstarted_aio_task_cancelled_before_first_step():
+    import asyncio
+    from inspect import CORO_CLOSED, getcoroutinestate
+
+    async def child():
+        pass  # pragma: no cover
+
+    async def main():
+        coro = child()
+        task = asyncio.get_running_loop().create_task(coro)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert getcoroutinestate(coro) == CORO_CLOSED
+        assert not has_portal(task)
+
+    _run_with_portal_task_factory(main)
+
+
+def test_bestow_aio_task_with_non_native_coroutine():
+    import asyncio
+    import collections.abc
+
+    class WrappedCoro(collections.abc.Coroutine):
+        def __init__(self, coro):
+            self._coro = coro
+
+        def send(self, value):
+            return self._coro.send(value)
+
+        def throw(self, *exc):
+            return self._coro.throw(*exc)  # pragma: no cover
+
+        def __await__(self):
+            return self  # pragma: no cover
+
+    async def child():
+        await asyncio.sleep(0)
+        return await_(asyncio.sleep(0, "result"))
+
+    async def main():
+        task = asyncio.get_running_loop().create_task(WrappedCoro(child()))
+        assert await task == "result"
+
+    _run_with_portal_task_factory(main)

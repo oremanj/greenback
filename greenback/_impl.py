@@ -9,6 +9,7 @@ import types
 import weakref
 from contextlib import contextmanager, asynccontextmanager
 from functools import partial
+from inspect import CORO_CREATED, getcoroutinestate, iscoroutine
 from typing import (
     Any,
     AsyncIterator,
@@ -90,7 +91,11 @@ def async_yield_ready() -> Generator[Any, Any, Any]:
     return (yield "ready")
 
 
-async def greenback_shim(task: object, orig_coro: Coroutine[Any, Any, Any]) -> Any:
+async def greenback_shim(
+    task: object,
+    orig_coro: Coroutine[Any, Any, Any],
+    first_send: outcome.Outcome[Any] | None,
+) -> Any:
     """When a task has called ensure_portal(), its coroutine object is a coroutine
     for this function. This function then invokes each step of the task's original
     coroutine in a context that allows suspending via greenlet.
@@ -108,12 +113,18 @@ async def greenback_shim(task: object, orig_coro: Coroutine[Any, Any, Any]) -> A
     #   be None, but the next send into an already-running task might not
     #   want to be None.
     #
+    #   A task that hasn't started yet has no such mismatch; for one,
+    #   bestow_portal() passes *first_send* instead of priming the shim.
+    #
     # Portalizing an already-running task (bestow_portal(), ensure_portal())
     # uses this wrapper. Creating a portal around a new function
     # (with_portal_run(), with_portal_run_tree()) uses the inner
     # _greenback_shim directly.
 
-    next_send = await outcome.acapture(async_yield_ready)
+    if first_send is None:
+        next_send = await outcome.acapture(async_yield_ready)
+    else:
+        next_send = first_send
     task_portals[task] = greenlet.getcurrent()
     try:
         return await _greenback_shim(orig_coro, next_send)  # type: ignore
@@ -391,6 +402,14 @@ def set_aio_task_coro(
     _ctypes.Py_DECREF(old_coro)
 
 
+def _finish_unstarted(
+    orig_coro: Coroutine[Any, Any, Any], task: asyncio.Task[Any]
+) -> None:
+    if getcoroutinestate(orig_coro) == CORO_CREATED:
+        orig_coro.close()
+        task_portals.pop(task, None)
+
+
 def bestow_portal(task: trio.lowlevel.Task | asyncio.Task[Any]) -> None:
     """Ensure that the given async *task* is able to use :func:`greenback.await_`.
 
@@ -405,6 +424,7 @@ def bestow_portal(task: trio.lowlevel.Task | asyncio.Task[Any]) -> None:
         return
 
     # Create the shim coroutine
+    first_send: outcome.Outcome[Any] | None = None
     if type(task).__module__.startswith("trio."):
         try:
             from trio.lowlevel import Task
@@ -413,24 +433,33 @@ def bestow_portal(task: trio.lowlevel.Task | asyncio.Task[Any]) -> None:
                 from trio.hazmat import Task
 
         assert isinstance(task, Task)
-        shim_coro = greenback_shim(task, task.coro)
-        commit: Callable[[], None] = partial(setattr, task, "coro", shim_coro)
+        orig_coro: Coroutine[Any, Any, Any] | None = task.coro
+        set_coro: Callable[[Coroutine[Any, Any, Any]], None] = partial(
+            setattr, task, "coro"
+        )
     else:
         import asyncio
 
         assert isinstance(task, asyncio.Task)
         orig_coro = task.get_coro()
-        assert orig_coro is not None
-        shim_coro = greenback_shim(task, orig_coro)
-        commit = partial(set_aio_task_coro, task, shim_coro)
+        if iscoroutine(orig_coro) and getcoroutinestate(orig_coro) == CORO_CREATED:
+            # Don't prime, so the task still looks unstarted (as anyio's
+            # cancel scopes check) until it runs its first step
+            first_send = outcome.Value(None)
+            # Close orig_coro if the task is cancelled before its first step
+            task.add_done_callback(partial(_finish_unstarted, orig_coro))
+        set_coro = partial(set_aio_task_coro, task)
 
-    # Step it once so it's ready to get resumed by the event loop
-    first_yield = shim_coro.send(None)
-    assert first_yield == "ready"
+    assert orig_coro is not None
+    shim_coro = greenback_shim(task, orig_coro, first_send)
+    if first_send is None:
+        # Step it once so it's ready to get resumed by the event loop
+        first_yield = shim_coro.send(None)
+        assert first_yield == "ready"
 
     # Update so the event loop will resume shim_coro rather than the
     # original task coroutine
-    commit()
+    set_coro(shim_coro)
 
     # Note that this task has been portalized so we don't try to do it again.
     # Its parent greenlet (the value in this mapping) will be set on its
